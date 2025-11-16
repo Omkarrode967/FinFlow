@@ -1,0 +1,791 @@
+{
+  "name": "100 stocks Hugging face",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -928,
+        192
+      ],
+      "id": "bc1eb01d-baee-41f7-8507-5444732af351",
+      "name": "Telegram Trigger",
+      "webhookId": "0c0030df-d253-4a9e-805c-2ec5607dfd85",
+      "credentials": {
+        "telegramApi": {
+          "id": "8NJDKoaqeqHtY2CJ",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "=https://news.google.com/rss/search?q={{ $json.ticker }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -160,
+        688
+      ],
+      "id": "a017a44d-3607-493b-89e9-98aedd4f656a",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.xml",
+      "typeVersion": 1,
+      "position": [
+        96,
+        688
+      ],
+      "id": "4d6115ea-ed10-4f96-8fbc-2826810683e0",
+      "name": "XML"
+    },
+    {
+      "parameters": {
+        "jsCode": "// This node runs only ONCE and gets all items from the Merge node.\nconst allMergedItems = $items(\"Merge1\");\nconst finalArticleList = [];\n\n// Loop 1: Go through each of the incoming items (stocks)\nfor (const item of allMergedItems) {\n  const inputData = item.json;\n  const currentTicker = inputData.ticker;\n  \n  // Safety check to make sure there are articles to process\n  if (!inputData.rss || !inputData.rss.channel || !inputData.rss.channel.item) {\n    continue; // Skip this stock if it has no news path\n  }\n\n  // Ensure 'articles' is always an array, even for a single item.\n  const articles = [].concat(inputData.rss.channel.item || []);\n\n  // Loop 2: Go through the articles for the current stock\n  for (const article of articles) {\n    \n    // NEW: Validate the article structure before processing.\n    // Skip the article if it's missing, has no title, or has no description/summary.\n    if (!article || !article.title || !article.description || article.description.trim().length === 0) {\n      continue;\n    }\n\n    const cleanSummary = (article.description || '')\n      .split('&nbsp;')[0]\n      .replace(/<[^>]*>/g, '')\n      .trim();\n\n    // Final check to ensure the cleaning process didn't result in an empty summary\n    if (cleanSummary.length === 0) {\n      continue;\n    }\n\n    finalArticleList.push({\n      json: {\n        ticker: currentTicker,\n        title: article.title,\n        link: article.link,\n        published: article.pubDate,\n        summary: cleanSummary,\n        source: article.source,\n      }\n    });\n  }\n}\n\n// Return one single, long list containing all articles from all stocks\nreturn finalArticleList;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        624,
+        672
+      ],
+      "id": "6a70dd05-3712-4dc3-8b68-d872ff691067",
+      "name": "GetArticle",
+      "alwaysOutputData": false
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8000/analyze",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"inputs\": \"{{$json.summary.json()}}\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        992,
+        784
+      ],
+      "id": "a7f20e83-bf4a-4617-bf8f-06f9e0b83f9d",
+      "name": "GetSentiments"
+    },
+    {
+      "parameters": {
+        "jsCode": "// This node runs once and gets ALL items from Merge2\nconst allItems = $items(\"Merge2\"); // Make sure 'Merge2' is the correct name\n\nconst groupedByTicker = {};\n\n// --- Step 1: Group all items by their ticker ---\nfor (const item of allItems) {\n  // The ticker is now at the top level of the JSON\n  const ticker = item.json.ticker;\n  if (!ticker) continue;\n\n  if (!groupedByTicker[ticker]) {\n    groupedByTicker[ticker] = [];\n  }\n  // Add the current item's JSON to its group\n  groupedByTicker[ticker].push(item.json);\n}\n\nconst finalOutput = [];\n\n// --- Step 2: Calculate the sentiment for each group ---\nfor (const ticker in groupedByTicker) {\n  const allScoresInGroup = groupedByTicker[ticker];\n  const positiveScores = [];\n  const negativeScores = [];\n\n  allScoresInGroup.forEach(scoreObject => {\n    // The sentiment data from the API is now nested inside keys \"0\", \"1\", \"2\"\n    // We need to check all of them to find the 'positive' and 'negative' labels\n    for (const key in scoreObject) {\n      if (scoreObject[key] && scoreObject[key].label === 'positive') {\n        positiveScores.push(scoreObject[key].score);\n      } else if (scoreObject[key] && scoreObject[key].label === 'negative') {\n        negativeScores.push(scoreObject[key].score);\n      }\n    }\n  });\n\n  const positiveSum = positiveScores.reduce((a, b) => a + b, 0);\n  const negativeSum = negativeScores.reduce((a, b) => a + b, 0);\n  const avgPositive = positiveScores.length > 0 ? positiveSum / positiveScores.length : 0;\n  const avgNegative = negativeScores.length > 0 ? negativeSum / negativeScores.length : 0;\n  \n  const normalizedScore = avgPositive - avgNegative;\n  let dominantLabel = 'neutral';\n  if (normalizedScore > 0.05) dominantLabel = 'positive';\n  if (normalizedScore < -0.05) dominantLabel = 'negative';\n\n  finalOutput.push({\n    json: {\n      ticker: ticker,\n      dominantSentimentLabel: dominantLabel,\n      normalizedSentimentScore: normalizedScore,\n    }\n  });\n}\n\nreturn finalOutput;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        384
+      ],
+      "id": "882b6e9f-3b4e-4967-80fd-5d9fd3f98a3d",
+      "name": "Code"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "numberInputs": 4,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        832,
+        -48
+      ],
+      "id": "f483071a-1c98-47c5-808a-123545f80f5f",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Get the correctly merged input data for one stock\nconst inputData = $json;\n\n// Extract the data from the newly named fields\nconst currentTicker = inputData.ticker;\n// The helper functions expect a 'chart' property, so we re-wrap the data\nconst dailyRaw = { chart: inputData.dailyChart };\nconst weeklyRaw = { chart: inputData.weeklyChart };\nconst monthlyRaw = { chart: inputData.monthlyChart };\n\n// Helper function to parse candles (no changes needed)\nfunction parseCandles(rawData, interval) {\n  const finalCleanData = [];\n  if (rawData && rawData.chart && rawData.chart.result && rawData.chart.result.length > 0) {\n    const result = rawData.chart.result[0];\n    const timestamps = result.timestamp;\n    const indicators = result.indicators.quote[0];\n    if (timestamps && indicators) {\n      for (let i = 0; i < timestamps.length; i++) {\n        if (indicators.open[i] !== null) {\n          finalCleanData.push({\n            timestamp: new Date(timestamps[i] * 1000).toISOString(),\n            open: indicators.open[i],\n            high: indicators.high[i],\n            low: indicators.low[i],\n            close: indicators.close[i],\n            volume: indicators.volume[i],\n            interval: interval,\n          });\n        }\n      }\n    }\n  }\n  return finalCleanData;\n}\n\n// Helper function to calculate SMA (no changes needed)\nfunction calculateSMA(data, period) {\n  if (data.length < period) return [];\n  const result = [];\n  for (let i = period - 1; i < data.length; i++) {\n    let sum = 0;\n    for (let j = 0; j < period; j++) {\n      sum += data[i - j].close;\n    }\n    const average = sum / period;\n    result.push({\n      timestamp: data[i].timestamp,\n      close: data[i].close,\n      sma: parseFloat(average.toFixed(2))\n    });\n  }\n  return result;\n}\n\n// Process the data for each interval\nconst dailyCandles = parseCandles(dailyRaw, '1d');\nconst weeklyCandles = parseCandles(weeklyRaw, '1wk');\nconst monthlyCandles = parseCandles(monthlyRaw, '1mo');\n\nconst dailySMA = calculateSMA(dailyCandles, 20);\nconst weeklySMA = calculateSMA(weeklyCandles, 20);\nconst monthlySMA = calculateSMA(monthlyCandles, 20);\n\n// Return the final analysis object for this one stock\nreturn {\n  json: {\n    ticker: currentTicker,\n    dailyAnalysis: dailySMA.slice(-5),\n    weeklyAnalysis: weeklySMA.slice(-5),\n    monthlyAnalysis: monthlySMA.slice(-5)\n  }\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1424,
+        -16
+      ],
+      "id": "8bce07ea-4c25-4ae9-a40e-72d6c0a62466",
+      "name": "TechnicalAnalysis"
+    },
+    {
+      "parameters": {
+        "url": "=https://query1.finance.yahoo.com/v8/finance/chart/{{ $json.ticker }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "range",
+              "value": "1y"
+            },
+            {
+              "name": "interval",
+              "value": "1d"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        224,
+        -160
+      ],
+      "id": "f9715f9a-13c5-42a1-9aa1-40e2f45bcfc7",
+      "name": "1day",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get the incoming item's JSON data\nconst itemJson = $json;\n\n// **FIX:** Look for 'message.text' instead of just 'text'\nif (!itemJson.message || !itemJson.message.text || typeof itemJson.message.text !== 'string') {\n  // If no valid text, return an empty array to stop gracefully\n  return [];\n}\n\n// **FIX:** Get the text from the correct location\nconst messageText = itemJson.message.text;\n\n// Find the first space to separate command from tickers\nconst firstSpaceIndex = messageText.indexOf(' ');\n\n// Check if a space exists\nif (firstSpaceIndex === -1) {\n  return []; // No tickers found, stop\n}\n\nconst tickerString = messageText.substring(firstSpaceIndex + 1);\nconst tickers = tickerString.split(',');\n\nreturn tickers.map(ticker => {\n  const trimmedTicker = ticker.trim();\n  if (trimmedTicker) { // Ensure the ticker is not an empty string\n    return {\n      json: {\n        ticker: trimmedTicker\n      }\n    };\n  }\n}).filter(Boolean); // Filter out any empty results"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -592,
+        192
+      ],
+      "id": "90313f92-3d1a-4a34-9d57-fe608bf17695",
+      "name": "TickerParser"
+    },
+    {
+      "parameters": {
+        "url": "=https://query1.finance.yahoo.com/v8/finance/chart/{{ $json.ticker }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "range",
+              "value": "5y"
+            },
+            {
+              "name": "interval",
+              "value": "1wk"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        224,
+        48
+      ],
+      "id": "318f64c2-0990-42b7-ac69-33059854dbb7",
+      "name": "1week",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "=https://query1.finance.yahoo.com/v8/finance/chart/{{ $json.ticker }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "range",
+              "value": "10y"
+            },
+            {
+              "name": "interval",
+              "value": "1mo"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        224,
+        256
+      ],
+      "id": "cca806aa-dd2f-4ed0-abd4-4252c8f9c625",
+      "name": "1 month",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "advanced": true,
+        "mergeByFields": {
+          "values": [
+            {
+              "field1": "ticker",
+              "field2": "ticker"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1792,
+        112
+      ],
+      "id": "57b20533-090a-44b3-afa1-a1b8384f0c67",
+      "name": "Combined"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1312,
+        576
+      ],
+      "id": "88e34640-f57e-457d-81ba-14dd7f34fe95",
+      "name": "Merge2"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $json;\n// Rename 'chart' to 'monthlyChart'\nitem.monthlyChart = item.chart;\ndelete item.chart;\nreturn { json: item };"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        256
+      ],
+      "id": "c039d687-5ca4-43fb-90d3-e66ccf1d37d0",
+      "name": "1 month code"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $json;\n// Rename 'chart' to 'weeklyChart'\nitem.weeklyChart = item.chart;\ndelete item.chart;\nreturn { json: item };"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        48
+      ],
+      "id": "cb40b102-2c58-466f-8c6f-2b363904c530",
+      "name": "1week code"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $json;\n// Rename 'chart' to 'dailyChart'\nitem.dailyChart = item.chart;\ndelete item.chart;\nreturn { json: item };"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        -160
+      ],
+      "id": "0b8d0475-1efd-40d4-a9b0-3bba134a6c71",
+      "name": "1day code"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        400,
+        688
+      ],
+      "id": "459f23d0-4e80-4968-9c0d-4bcdb9815785",
+      "name": "Merge1"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=You are an expert tactical trading analyst specializing in short-term, overnight trades for the Indian market.\n\nYour primary goal is to identify a high-probability **overnight trade** for **tomorrow, {{ $now.plus({ days: 1 }).toFormat('MMMM d, yyyy') }}**. The trade should be entered near today's close and planned for exit (\"square off\") by tomorrow's close.\n\n---\n\n## **Strategic Framework**\n1.  **Trend as a Filter:** First, use the long-term data (Weekly and Monthly SMAs) to determine the primary market trend. You are only allowed to suggest a 'BUY' if the long-term trend is bullish. You are only allowed to suggest a 'SELL' if the long-term trend is bearish.\n2.  **Entry Trigger:** Use the short-term data (today's closing price and news sentiment) to decide if now is an opportune moment to enter a trade in the direction of the primary trend.\n\n---\n\n## **Trading Logic and Rules**\nYour recommendation **MUST** be 'BUY' or 'SELL'.\n\n1.  **BUY Recommendation (Overnight Long):**\n    * **Condition:** The primary trend is bullish (Weekly & Monthly close > SMA) AND the short-term context is favorable.\n    * **Action:** Recommend 'BUY'.\n\n2.  **SELL Recommendation (Overnight Short):**\n    * **Condition:** The primary trend is bearish (Weekly & Monthly close < SMA) AND the short-term context is favorable.\n    * **Action:** Recommend 'SELL'.\n\n---\n\n## **Market Data for Analysis**\n* **Ticker:** {{ $json.ticker }}\n* **Long-Term Trend Data (The Filter):**\n    * **Last Weekly Close:** {{ $json.weeklyAnalysis.slice(-1)[0]?.close ?? 'N/A' }} | **20-Week SMA:** {{ $json.weeklyAnalysis.slice(-1)[0]?.sma ?? 'N/A' }}\n    * **Last Monthly Close:** {{ $json.monthlyAnalysis.slice(-1)[0]?.close ?? 'N/A' }} | **20-Month SMA:** {{ $json.monthlyAnalysis.slice(-1)[0]?.sma ?? 'N/A' }}\n* **Short-Term Context Data (The Trigger):**\n    * **Today's Closing Price:** {{ $json.dailyAnalysis.slice(-1)[0]?.close ?? 'N/A' }}\n    * **Dominant News Sentiment:** {{ $json.dominantSentimentLabel }}\n\n---\n\n## **Required Output Format**\nYour final output **MUST** be a single, clean JSON object. The target and stop-loss must be realistic for a single-day trade.\n\n{\n  \"ticker\": \"TICKER.NS\",\n  \"recommendation\": \"BUY\",\n  \"entry_price\": 3112.50,\n  \"stop_loss_price\": 3090.00,\n  \"target_price\": 3155.00,\n  \"reasoning\": \"The primary long-term trend is strongly bullish. Today's positive sentiment and strong close provide a good entry trigger for a potential upward move tomorrow.\",\n  \"overnight_trade_plan\": \"Enter near today's close. Plan to square off the position tomorrow before 3:30 PM, either at the target or stop-loss, to complete the overnight trade.\"\n}",
+        "options": {
+          "systemMessage": "## **Output Format**\nYour final output MUST be a single, clean JSON object. Provide absolutely no other text, explanations, or markdown formatting.\n\nExample Format:\n{\n  \"Technical Recommendation\": \"BUY\",\n  \"Entry Price\": \"150.00\",\n  \"Stop-Loss\": \"135.00\",\n  \"Target/Exit Price\": \"200.00\"\n}"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        2192,
+        112
+      ],
+      "id": "d4802cae-3ae5-4765-8244-950c87380e98",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-4.1-mini",
+          "mode": "list",
+          "cachedResultName": "gpt-4.1-mini"
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        2176,
+        416
+      ],
+      "id": "d7c5645a-fff2-49e9-a567-4f7641429ad9",
+      "name": "OpenAI Chat Model",
+      "credentials": {
+        "openAiApi": {
+          "id": "7wBd278jG8JnpH6y",
+          "name": "OpenAi account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1LpOhKbhmXRTV0AKvwbJXAOM21dGbKfTsRr8leEI7qs8",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "entry_price": "={{ $json.entry_price }}",
+            "stop_loss_price": "={{ $json.stop_loss_price }}",
+            "ticker": "={{ $json.ticker }}",
+            "recommendation": "={{ $json.recommendation }}",
+            "target_price": "={{ $json.target_price }}",
+            "reasoning": "={{ $json.reasoning }}",
+            "overnight_trade_plan": "={{ $json.overnight_trade_plan }}"
+          },
+          "matchingColumns": [
+            "ticker"
+          ],
+          "schema": [
+            {
+              "id": "ticker",
+              "displayName": "ticker",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "recommendation",
+              "displayName": "recommendation",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "entry_price",
+              "displayName": "entry_price",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "stop_loss_price",
+              "displayName": "stop_loss_price",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "target_price",
+              "displayName": "target_price",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "reasoning",
+              "displayName": "reasoning",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "overnight_trade_plan",
+              "displayName": "overnight_trade_plan",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "output",
+              "displayName": "output",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2752,
+        112
+      ],
+      "id": "396ebe35-1e31-4b76-beb1-75a1b0430bde",
+      "name": "Append row in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "qagxWUlVUuMzm1qj",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// In \"Run Once for Each Item\" mode, n8n provides 'item' automatically.\n\n// Get the AI's output which is a string of JSON.\nconst jsonString = item.json.output;\n\n// Parse the string into a real JSON object.\nconst parsedData = JSON.parse(jsonString);\n\n// Add all the fields from the parsed data back into the main item.\nObject.assign(item.json, parsedData);\n\n// Delete the original 'output' field as it's no longer needed.\ndelete item.json.output;\n\n// Return the newly structured item. n8n will do this for every stock.\nreturn item;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2544,
+        112
+      ],
+      "id": "1af62fd7-8ba6-4cca-a0f1-f2ee8a601914",
+      "name": "Code2"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "TickerParser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request": {
+      "main": [
+        [
+          {
+            "node": "XML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "XML": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "GetArticle": {
+      "main": [
+        [
+          {
+            "node": "Merge2",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "GetSentiments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GetSentiments": {
+      "main": [
+        [
+          {
+            "node": "Merge2",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Code": {
+      "main": [
+        [
+          {
+            "node": "Combined",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "TechnicalAnalysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TechnicalAnalysis": {
+      "main": [
+        [
+          {
+            "node": "Combined",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1day": {
+      "main": [
+        [
+          {
+            "node": "1day code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TickerParser": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "1 month",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "1week",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "1day",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1week": {
+      "main": [
+        [
+          {
+            "node": "1week code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1 month": {
+      "main": [
+        [
+          {
+            "node": "1 month code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combined": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge2": {
+      "main": [
+        [
+          {
+            "node": "Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1 month code": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 3
+          }
+        ]
+      ]
+    },
+    "1week code": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "1day code": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge1": {
+      "main": [
+        [
+          {
+            "node": "GetArticle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Code2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code2": {
+      "main": [
+        [
+          {
+            "node": "Append row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "timeSavedPerExecution": 1
+  },
+  "versionId": "43409e2a-31ee-4806-89ba-735a136e28f9",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "4e842c9197326ebb01b0b8547f01c8b48f1dbb934623b88de26a1c5d9ea664be"
+  },
+  "id": "Mxb02lSDbKFdMEp2",
+  "tags": []
+}
